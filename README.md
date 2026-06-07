@@ -32,13 +32,17 @@ commands:
 {
   "command": "open-url",
   "extra_args": ["https://www.example.com"]
+  // Optional, default is 0. The server will wait for the command
+  // to finish before responding for the specified number of seconds.
+  "wait_in_seconds": 0
 }
 ```
 
 #### Response
 
 No response body. The server will execute the command specified in the request
-body with the extra arguments without waiting for the command to stop.
+body with the extra arguments without waiting for the command to stop (if
+`"wait_in_seconds"` is `0`).
 
 ## Supported Platforms
 

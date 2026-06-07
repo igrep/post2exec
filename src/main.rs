@@ -2,8 +2,9 @@ use std::{
     collections::HashMap,
     net::{IpAddr, SocketAddr},
     path::PathBuf,
-    process::Command,
+    process::Stdio,
     sync::Arc,
+    time::Duration,
 };
 
 use anyhow::{bail, Context, Result};
@@ -46,6 +47,8 @@ struct ExecuteRequest {
     command: String,
     #[serde(default)]
     extra_args: Vec<String>,
+    #[serde(default)]
+    wait_in_seconds: u64,
 }
 
 #[derive(Clone)]
@@ -114,33 +117,67 @@ async fn execute(
         .commands
         .get(&req.command)
         .ok_or(StatusCode::NOT_FOUND)?;
-
-    spawn_configured(spec, &req.extra_args).map_err(|e| {
-        error!(error = %e, command = %req.command, "failed to spawn command");
-        StatusCode::INTERNAL_SERVER_ERROR
-    })?;
-
-    Ok(StatusCode::NO_CONTENT)
+    execute_with_timeout(spec, &req.extra_args, req.wait_in_seconds)
+        .await
+        .map_err(|e| {
+            error!(error = %e, command = %req.command, "failed to execute command");
+            StatusCode::INTERNAL_SERVER_ERROR
+        })
 }
 
-fn spawn_configured(spec: &ConfiguredCommand, extra_args: &[String]) -> Result<()> {
+async fn execute_with_timeout(
+    spec: &ConfiguredCommand,
+    extra_args: &[String],
+    wait_seconds: u64,
+) -> Result<StatusCode> {
+    let mut cmd = build_command(spec);
+    cmd.args(&spec.args)
+        .args(extra_args)
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+
+    let mut child = cmd
+        .spawn()
+        .with_context(|| format!("spawn {}", spec.name))?;
+
+    if wait_seconds == 0 {
+        info!(command = %spec.name, "wait_seconds is 0, not waiting for command");
+        return Ok(StatusCode::NO_CONTENT);
+    }
+
+    let timeout = Duration::from_secs(wait_seconds);
+
+    match tokio::time::timeout(timeout, child.wait()).await {
+        Ok(Ok(status)) => {
+            info!(command = %spec.name, exit_code = ?status.code(), "command completed");
+            Ok(StatusCode::NO_CONTENT)
+        }
+        Ok(Err(e)) => {
+            bail!("failed to wait for command: {}", e);
+        }
+        Err(_) => {
+            info!(command = %spec.name, wait_seconds, "command timeout, killing process");
+            let _ = child.kill().await;
+            Ok(StatusCode::GATEWAY_TIMEOUT)
+        }
+    }
+}
+
+fn build_command(spec: &ConfiguredCommand) -> tokio::process::Command {
     #[cfg(windows)]
-    let mut cmd = if spec.command.eq_ignore_ascii_case("start") {
-        // `start` is a cmd.exe builtin.
-        let mut c = Command::new("cmd");
-        c.arg("/C").arg("start").arg("");
-        c
-    } else {
-        Command::new(&spec.command)
-    };
+    {
+        if spec.command.eq_ignore_ascii_case("start") {
+            // `start` is a cmd.exe builtin.
+            let mut c = tokio::process::Command::new("cmd");
+            c.arg("/C").arg("start").arg("");
+            c
+        } else {
+            tokio::process::Command::new(&spec.command)
+        }
+    }
 
     #[cfg(not(windows))]
-    let mut cmd = Command::new(&spec.command);
-
-    cmd.args(&spec.args).args(extra_args);
-    cmd.spawn()
-        .with_context(|| format!("spawn {}", spec.name))?;
-    Ok(())
+    tokio::process::Command::new(&spec.command)
 }
 
 #[cfg(test)]
